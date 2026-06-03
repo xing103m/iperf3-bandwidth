@@ -136,24 +136,64 @@ def print_title():
 
 
 def list_interfaces():
-    try:
-        result = subprocess.run(
-            ["ip", "-j", "addr"],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-        )
-        return parse_ip_json(result.stdout)
-    except Exception:
-        result = subprocess.run(
-            ["ip", "addr"],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-        )
-        return parse_ip_addr(result.stdout)
+    interfaces = []
+    for command, parser in (
+        (["ip", "-o", "-4", "addr", "show"], parse_ip_one_line),
+        (["ip", "-br", "addr"], parse_ip_brief),
+        (["ip", "-j", "addr"], parse_ip_json),
+        (["ip", "addr"], parse_ip_addr),
+    ):
+        try:
+            result = subprocess.run(
+                command,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
+            interfaces = merge_interfaces(interfaces, parser(result.stdout))
+        except Exception:
+            pass
+    return interfaces
+
+
+def merge_interfaces(existing, new_items):
+    merged = list(existing)
+    seen = set(["{}|{}".format(item.name, item.ipv4) for item in merged])
+    for item in new_items:
+        key = "{}|{}".format(item.name, item.ipv4)
+        if key not in seen:
+            merged.append(item)
+            seen.add(key)
+    return merged
+
+
+def parse_ip_one_line(raw):
+    interfaces = []
+    for line in raw.splitlines():
+        match = re.match(r"^\d+:\s+([^ ]+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?\b", line)
+        if match:
+            name = clean_interface_name(match.group(1))
+            if name != "lo":
+                interfaces.append(Interface(name, match.group(2)))
+    return interfaces
+
+
+def parse_ip_brief(raw):
+    interfaces = []
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        name = clean_interface_name(parts[0])
+        if name == "lo":
+            continue
+        for value in parts[2:]:
+            match = re.match(r"^(\d+\.\d+\.\d+\.\d+)(?:/\d+)?$", value)
+            if match:
+                interfaces.append(Interface(name, match.group(1)))
+                break
+    return interfaces
 
 
 def parse_ip_json(raw):
@@ -181,10 +221,14 @@ def parse_ip_addr(raw):
             continue
         if not current_name:
             continue
-        inet = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/\d+", line)
+        inet = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?\b", line)
         if inet:
             interfaces.append(Interface(current_name, inet.group(1)))
     return interfaces
+
+
+def clean_interface_name(name):
+    return name.split("@", 1)[0].rstrip(":")
 
 
 def choose_interfaces(interfaces):
